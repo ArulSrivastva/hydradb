@@ -7,7 +7,7 @@
 //! with nothing unread on it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use deadpool::managed::{self, Metrics, Object, Pool, RecycleError, RecycleResult};
@@ -199,13 +199,21 @@ struct PoolGauges {
     idle: IntGaugeVec,
 }
 
+fn read_pools(pools: &RwLock<PoolMap>) -> RwLockReadGuard<'_, PoolMap> {
+    pools.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_pools(pools: &RwLock<PoolMap>) -> RwLockWriteGuard<'_, PoolMap> {
+    pools.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Collector for PoolGauges {
     fn desc(&self) -> Vec<&Desc> {
         self.connections.desc().into_iter().chain(self.idle.desc()).collect()
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        for (node, pool) in self.pools.read().expect("pool map").iter() {
+        for (node, pool) in read_pools(&self.pools).iter() {
             let status = pool.pool.status();
             self.connections.with_label_values(&[node.as_str()]).set(status.size as i64);
             self.idle.with_label_values(&[node.as_str()]).set(status.available as i64);
@@ -253,12 +261,12 @@ impl BackendPools {
 
     /// The pool for `node` at `addr`, created on first use.
     pub fn pool(&self, node: &NodeId, addr: &str) -> Arc<NodePool> {
-        if let Some(pool) = self.pools.read().expect("pool map").get(node) {
+        if let Some(pool) = read_pools(&self.pools).get(node) {
             if pool.addr == addr {
                 return Arc::clone(pool);
             }
         }
-        let mut pools = self.pools.write().expect("pool map");
+        let mut pools = write_pools(&self.pools);
         if let Some(pool) = pools.get(node) {
             if pool.addr == addr {
                 return Arc::clone(pool);
@@ -296,10 +304,7 @@ impl BackendPools {
 
     /// Per node pool statistics, keyed by node id.
     pub fn stats(&self) -> Vec<(NodeId, PoolStats)> {
-        let mut stats: Vec<_> = self
-            .pools
-            .read()
-            .expect("pool map")
+        let mut stats: Vec<_> = read_pools(&self.pools)
             .iter()
             .map(|(node, pool)| {
                 let status = pool.pool.status();
@@ -325,5 +330,33 @@ pub(crate) fn release(mut conn: PooledConn, ready: bool) {
     conn.idle_since = Instant::now();
     if !ready {
         drop(Object::take(conn));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackendPools, PoolConfig};
+    use prometheus::Registry;
+    use std::sync::Arc;
+    use turbolay_proxy_core::types::NodeId;
+
+    #[test]
+    fn pool_map_recovers_from_rwlock_poison() {
+        let registry = Registry::new();
+        let pools = BackendPools::new(PoolConfig::default(), Arc::from("token"), 1024, &registry);
+
+        let lock = Arc::clone(&pools.pools);
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.write().expect("lock unpoisoned before test panic");
+            panic!("simulated panic while holding pool map lock");
+        })
+        .join();
+
+        let node = NodeId::new("node-1");
+        let _pool = pools.pool(&node, "127.0.0.1:7687");
+        let stats = pools.stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].0, node);
+        assert!(!registry.gather().is_empty());
     }
 }
