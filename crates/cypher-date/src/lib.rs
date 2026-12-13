@@ -28,8 +28,8 @@ pub fn parse_date(text: &str) -> Option<NaiveDate> {
     let (year, month, day) = match parts.as_slice() {
         [year, month, day] => (*year, *month, *day),
         [year, month] => (*year, *month, "01"),
-        [year] if year.len() == 4 => (*year, "01", "01"),
         [basic] if basic.len() == 8 && basic.bytes().all(|byte| byte.is_ascii_digit()) => (&basic[..4], &basic[4..6], &basic[6..]),
+        [year] if year.len() >= 4 => (*year, "01", "01"),
         _ => return None,
     };
     let all_digits = |part: &str, length: usize| part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit());
@@ -37,4 +37,40 @@ pub fn parse_date(text: &str) -> Option<NaiveDate> {
         return None;
     }
     NaiveDate::from_ymd_opt(sign * year.parse::<i32>().ok()?, month.parse().ok()?, day.parse().ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_date;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn parses_standard_and_reduced_precision_dates() {
+        assert_eq!(parse_date("2024-03-15"), NaiveDate::from_ymd_opt(2024, 3, 15));
+        assert_eq!(parse_date("2024-03"), NaiveDate::from_ymd_opt(2024, 3, 1));
+        assert_eq!(parse_date("2024"), NaiveDate::from_ymd_opt(2024, 1, 1));
+        assert_eq!(parse_date("20240315"), NaiveDate::from_ymd_opt(2024, 3, 15));
+    }
+
+    #[test]
+    fn parses_signed_and_extended_years() {
+        assert_eq!(parse_date("+2024-01-02"), NaiveDate::from_ymd_opt(2024, 1, 2));
+        assert_eq!(parse_date("-0044-03-15"), NaiveDate::from_ymd_opt(-44, 3, 15));
+        assert_eq!(parse_date("+10000-01-01"), NaiveDate::from_ymd_opt(10000, 1, 1));
+        assert_eq!(parse_date("+10000"), NaiveDate::from_ymd_opt(10000, 1, 1));
+        assert_eq!(parse_date("-10000"), NaiveDate::from_ymd_opt(-10000, 1, 1));
+    }
+
+    #[test]
+    fn rejects_invalid_dates_and_malformed_components() {
+        assert_eq!(parse_date(""), None);
+        assert_eq!(parse_date("202"), None);
+        assert_eq!(parse_date("2024-3-15"), None);
+        assert_eq!(parse_date("2024-03-5"), None);
+        assert_eq!(parse_date("2023-02-29"), None);
+        assert_eq!(parse_date("2024-13-01"), None);
+        assert_eq!(parse_date("2024-01-01-01"), None);
+        assert_eq!(parse_date("+"), None);
+        assert_eq!(parse_date("999999999999"), None);
+    }
 }
