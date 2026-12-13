@@ -783,3 +783,149 @@ impl Ownership {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Acquire, Current, PublicationError, PublicationStore, Publish};
+    use bytes::Bytes;
+    use slatedb::object_store::memory::InMemory;
+    use slatedb::object_store::path::Path;
+    use slatedb::object_store::ObjectStoreExt;
+    use slatedb_common::clock::{MockSystemClock, SystemClock};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn test_store(clock: Arc<MockSystemClock>) -> (Arc<InMemory>, PublicationStore) {
+        let object_store = Arc::new(InMemory::new());
+        let store = PublicationStore::new(object_store.clone(), Path::from("pub/test")).with_clock(clock);
+        (object_store, store)
+    }
+
+    #[tokio::test]
+    async fn acquire_publish_and_read_current() {
+        let clock = Arc::new(MockSystemClock::with_time(1_000));
+        let (_os, store) = test_store(clock);
+
+        assert_eq!(store.read_current().await.unwrap(), None);
+
+        let Acquire::Acquired(mut ownership) = store.acquire("node-a", Duration::from_secs(10)).await.unwrap() else {
+            panic!("expected acquisition");
+        };
+        assert_eq!(ownership.owner(), "node-a");
+        assert_eq!(ownership.epoch(), 1);
+        assert!(matches!(store.read_current().await.unwrap(), Some(Current::Unpublished(_))));
+
+        let Publish::Published { publication_id } = ownership.publish(10, Bytes::from_static(b"payload-10")).await.unwrap() else {
+            panic!("expected publish");
+        };
+        let Some(Current::Published { record, payload }) = store.read_current().await.unwrap() else {
+            panic!("expected published record");
+        };
+        assert_eq!(record.published_sequence, Some(10));
+        assert_eq!(record.publication_id.as_deref(), Some(publication_id.as_str()));
+        assert_eq!(payload, Bytes::from_static(b"payload-10"));
+    }
+
+    #[tokio::test]
+    async fn takeover_after_lease_expiry_fences_stale_owner() {
+        let clock = Arc::new(MockSystemClock::with_time(1_000));
+        let (_os, store) = test_store(clock.clone());
+
+        let Acquire::Acquired(mut owner_a) = store.acquire("node-a", Duration::from_secs(10)).await.unwrap() else {
+            panic!("expected owner_a acquisition");
+        };
+        assert!(matches!(
+            store.acquire("node-b", Duration::from_secs(10)).await.unwrap(),
+            Acquire::Held { ref owner, .. } if owner == "node-a"
+        ));
+
+        // Advance past the 10s lease so node-b can take over.
+        clock.advance(Duration::from_secs(11)).await;
+
+        let Acquire::Acquired(owner_b) = store.acquire("node-b", Duration::from_secs(10)).await.unwrap() else {
+            panic!("expected owner_b takeover");
+        };
+        assert_eq!(owner_b.epoch(), 2);
+
+        // Stale owner_a is fenced on both publish and renew.
+        assert!(matches!(
+            owner_a.publish(1, Bytes::from_static(b"stale")).await,
+            Err(PublicationError::Fenced)
+        ));
+        assert!(matches!(
+            owner_a.renew(Duration::from_secs(10)).await,
+            Err(PublicationError::Fenced)
+        ));
+    }
+
+    #[tokio::test]
+    async fn forward_only_sequence_and_republish() {
+        let clock = Arc::new(MockSystemClock::with_time(1_000));
+        let (_os, store) = test_store(clock);
+
+        let Acquire::Acquired(mut ownership) = store.acquire("node-a", Duration::from_secs(10)).await.unwrap() else {
+            panic!("expected acquisition");
+        };
+        assert!(matches!(
+            ownership.publish(20, Bytes::from_static(b"v20")).await.unwrap(),
+            Publish::Published { .. }
+        ));
+        assert_eq!(
+            ownership.publish(15, Bytes::from_static(b"v15")).await.unwrap(),
+            Publish::Superseded { current_sequence: 20 }
+        );
+        assert_eq!(
+            ownership.publish(20, Bytes::from_static(b"v20-dup")).await.unwrap(),
+            Publish::Superseded { current_sequence: 20 }
+        );
+        assert!(matches!(
+            ownership.republish(20, Bytes::from_static(b"v20-repaired")).await.unwrap(),
+            Publish::Published { .. }
+        ));
+        let Some(Current::Published { payload, .. }) = store.read_current().await.unwrap() else {
+            panic!("expected published record");
+        };
+        assert_eq!(payload, Bytes::from_static(b"v20-repaired"));
+    }
+
+    #[tokio::test]
+    async fn legacy_opaque_retains_sequence_and_release_preserves_publication() {
+        let clock = Arc::new(MockSystemClock::with_time(1_000));
+        let object_store = Arc::new(InMemory::new());
+        let root = Path::from("pub/legacy");
+        let legacy_path = Path::from("pub/legacy/current");
+        object_store
+            .put(&legacy_path, Bytes::from_static(b"legacy-bytes").into())
+            .await
+            .unwrap();
+
+        let store = PublicationStore::new(object_store, root)
+            .with_clock(clock)
+            .with_legacy_sequence(Arc::new(|bytes| (bytes.as_ref() == b"legacy-bytes").then_some(50)));
+
+        assert_eq!(
+            store.read_current().await.unwrap(),
+            Some(Current::Opaque(Bytes::from_static(b"legacy-bytes")))
+        );
+
+        let Acquire::Acquired(mut ownership) = store.acquire("node-a", Duration::from_secs(10)).await.unwrap() else {
+            panic!("expected acquisition");
+        };
+        assert_eq!(
+            ownership.publish(40, Bytes::from_static(b"older")).await.unwrap(),
+            Publish::Superseded { current_sequence: 50 }
+        );
+        assert!(matches!(
+            ownership.publish(51, Bytes::from_static(b"newer")).await.unwrap(),
+            Publish::Published { .. }
+        ));
+
+        ownership.release().await.unwrap();
+        let Some(Current::Published { record, payload }) = store.read_current().await.unwrap() else {
+            panic!("expected published record after release");
+        };
+        assert_eq!(record.owner, None);
+        assert_eq!(record.published_sequence, Some(51));
+        assert_eq!(payload, Bytes::from_static(b"newer"));
+    }
+}
