@@ -217,3 +217,89 @@ impl GraphRead for CsrGraph {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CsrGraph;
+    use hydradb_pg_graph_core::{Direction, Edge, GraphError, GraphRead, GraphSnapshot, Vertex};
+
+    fn v(id: i64, sort_key: &str) -> Vertex {
+        Vertex {
+            id,
+            sort_key: sort_key.to_string(),
+        }
+    }
+
+    fn e(id: i64, source: i64, target: i64) -> Edge {
+        Edge {
+            id,
+            source,
+            target,
+            kind: "REL".to_string(),
+        }
+    }
+
+    #[test]
+    fn builds_csr_and_iterates_incident_edges_by_direction_and_after() {
+        let snapshot = GraphSnapshot {
+            vertices: vec![v(2, "b"), v(1, "a"), v(3, "c")],
+            edges: vec![e(10, 1, 2), e(11, 1, 1), e(12, 3, 1)],
+        };
+        let mut graph = CsrGraph::build(snapshot).expect("valid snapshot");
+
+        assert_eq!(graph.vertices().iter().map(|vertex| vertex.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(graph.vertex(2).map(|vertex| vertex.sort_key.as_str()), Some("b"));
+        assert_eq!(graph.edge(10).map(|edge| edge.target), Some(2));
+
+        let out_1: Vec<i64> = graph.incident(1, Direction::Outgoing).map(|edge| edge.id).collect();
+        assert_eq!(out_1, vec![11, 10]);
+
+        let in_1: Vec<i64> = graph.incident(1, Direction::Incoming).map(|edge| edge.id).collect();
+        assert_eq!(in_1, vec![11, 12]);
+
+        // Self-loop edge 11 appears only once in Direction::Both.
+        let both_1: Vec<i64> = graph.incident(1, Direction::Both).map(|edge| edge.id).collect();
+        assert_eq!(both_1, vec![11, 10, 12]);
+
+        let after_11: Vec<i64> = graph.incident(1, Direction::Both).after(0).map(|edge| edge.id).collect();
+        assert_eq!(after_11, vec![10, 12]);
+
+        let expanded = graph.expand(&[1], Direction::Both).expect("expand");
+        let via_expand: Vec<i64> = expanded.incident(1).expect("vertex 1").map(|edge| edge.id).collect();
+        assert_eq!(via_expand, vec![11, 10, 12]);
+    }
+
+    #[test]
+    fn rejects_duplicate_vertex_duplicate_edge_and_dangling_endpoint() {
+        let dup_vertex = GraphSnapshot {
+            vertices: vec![v(1, "a"), v(1, "b")],
+            edges: vec![],
+        };
+        assert_eq!(CsrGraph::build(dup_vertex).unwrap_err(), GraphError::DuplicateVertexId(1));
+
+        let dup_edge = GraphSnapshot {
+            vertices: vec![v(1, "a"), v(2, "b")],
+            edges: vec![e(9, 1, 2), e(9, 2, 1)],
+        };
+        assert_eq!(CsrGraph::build(dup_edge).unwrap_err(), GraphError::DuplicateEdgeId(9));
+
+        let dangling = GraphSnapshot {
+            vertices: vec![v(1, "a")],
+            edges: vec![e(5, 1, 99)],
+        };
+        assert_eq!(
+            CsrGraph::build(dangling).unwrap_err(),
+            GraphError::DanglingEndpoint { edge_id: 5, vertex_id: 99 }
+        );
+    }
+
+    #[test]
+    fn build_cancellable_stops_when_cancelled() {
+        let snapshot = GraphSnapshot {
+            vertices: vec![v(1, "a"), v(2, "b")],
+            edges: vec![e(10, 1, 2)],
+        };
+        let err = CsrGraph::build_cancellable(snapshot, || true).unwrap_err();
+        assert_eq!(err, GraphError::Cancelled);
+    }
+}
